@@ -49,6 +49,9 @@ jobs:
       - name: Check bot imports
         run: python -c "import main, libsql_client"
 
+      - name: Test bot with mocked services
+        run: python -m unittest -v test_bot
+
       - name: Audit full installation including dashboard
         id: dashboard
         continue-on-error: true
@@ -62,6 +65,7 @@ jobs:
     name: 🚀 Execute Habr Pipeline
     if: github.event_name != 'pull_request'
     needs: security-scan
+    concurrency: habr-delivery
     runs-on: ubuntu-latest
 
     steps:
