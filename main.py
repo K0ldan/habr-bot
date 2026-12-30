@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import html
 import json
 import os
@@ -101,6 +102,8 @@ def detect_tech_keywords_local(text: str) -> List[str]:
 # ==========================================
 class Database:
     def __init__(self):
+        if bool(TURSO_DATABASE_URL) != bool(TURSO_AUTH_TOKEN):
+            raise RuntimeError("Для Turso укажите и URL, и токен")
         self.is_turso = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN)
         if self.is_turso:
             import libsql_client
@@ -116,6 +119,44 @@ class Database:
             print("Turso не настроена. Используем локальную базу SQLite (articles.db)...")
             self.conn = sqlite3.connect("articles.db")
             self.init_sqlite()
+        self._delivery_query("""
+            CREATE TABLE IF NOT EXISTS deliveries (
+                item TEXT NOT NULL, recipient TEXT NOT NULL,
+                PRIMARY KEY (item, recipient)
+            )
+        """, [])
+
+    def _delivery_query(self, sql, args):
+        if self.is_turso:
+            return self.client.execute(sql, args).rows
+        with self.conn:
+            return self.conn.execute(sql, args).fetchall()
+
+    def deliver(self, item, chat_ids, send):
+        """Keep confirmations across retries when only some chats succeed."""
+        # An empty recipient marks an attempted item even if every chat failed.
+        self._delivery_query(
+            "INSERT OR IGNORE INTO deliveries (item, recipient) VALUES (?, ?)", [item, ""]
+        )
+        confirmed = {row[0] for row in self._delivery_query(
+            "SELECT recipient FROM deliveries WHERE item = ?", [item]
+        )}
+        failures = []
+        for chat_id in dict.fromkeys(chat_ids):
+            recipient = hashlib.sha256(chat_id.encode()).hexdigest()
+            if recipient in confirmed:
+                continue
+            try:
+                send(chat_id)
+            except TelegramError as exc:
+                failures.append(str(exc))
+                continue
+            self._delivery_query(
+                "INSERT OR IGNORE INTO deliveries (item, recipient) VALUES (?, ?)",
+                [item, recipient],
+            )
+        if failures:
+            raise TelegramError(", ".join(failures))
 
     def init_turso(self):
         self.client.execute("""
@@ -210,22 +251,17 @@ class Database:
             cursor.execute("INSERT OR REPLACE INTO digests (week_key) VALUES (?)", (week_key,))
             self.conn.commit()
 
-    def get_recent_articles(self, limit: int = 50):
+    def get_recent_articles(self):
+        sql = """
+            SELECT url, title, hub, difficulty, article_type, tech_stack, summary, created_at
+            FROM articles
+            WHERE summary IS NOT NULL AND length(summary) > 5
+              AND created_at >= datetime('now', '-7 days')
+            ORDER BY created_at DESC
+        """
         if self.is_turso:
-            res = self.client.execute(
-                "SELECT url, title, hub, difficulty, article_type, tech_stack, summary, created_at "
-                "FROM articles WHERE summary IS NOT NULL AND length(summary) > 5 "
-                "ORDER BY created_at DESC LIMIT ?", [limit]
-            )
-            return res.rows
-        else:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                "SELECT url, title, hub, difficulty, article_type, tech_stack, summary, created_at "
-                "FROM articles WHERE summary IS NOT NULL AND length(summary) > 5 "
-                "ORDER BY created_at DESC LIMIT ?", (limit,)
-            )
-            return cursor.fetchall()
+            return self.client.execute(sql).rows
+        return self.conn.execute(sql).fetchall()
 
     def close(self):
         if self.is_turso:
@@ -363,6 +399,36 @@ def sanitize_telegram_html(text: str) -> str:
     )
 
 
+class TelegramError(RuntimeError):
+    pass
+
+
+def post_telegram(chat_id, text, reply_markup):
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+               "disable_web_page_preview": False, "reply_markup": reply_markup}
+    for formatted in (True, False):
+        if not formatted:
+            plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+            payload = {**payload, "text": plain[:4000]}
+            del payload["parse_mode"]
+        elif len(text) > 4000:
+            continue
+        try:
+            resp = requests.post(api_url, json=payload, timeout=10)
+            result = resp.json()
+        except (requests.RequestException, ValueError):
+            # Request exceptions may include the bot token in the URL.
+            raise TelegramError("Telegram недоступен или вернул неверный JSON") from None
+        if not isinstance(result, dict):
+            raise TelegramError("Неожиданный ответ Telegram")
+        if resp.ok and result.get("ok") is True:
+            return
+        if formatted and "can't parse entities" in str(result.get("description", "")):
+            continue
+        raise TelegramError(f"Telegram отклонил сообщение (HTTP {resp.status_code})")
+
+
 def send_telegram(chat_id: str, title: str, url: str, enriched: EnrichedArticle):
     """Отправка статьи с цветными бейджами, хэштегами и интерактивной кнопкой"""
     hashtags = " ".join([f"#{re.sub(r'[^a-zA-Zа-яА-Я0-9_]', '', t)}" for t in enriched.tech_stack[:5] if t])
@@ -392,7 +458,6 @@ def send_telegram(chat_id: str, title: str, url: str, enriched: EnrichedArticle)
         f"🛠 <b>Стек:</b> {hashtags}"
     )
 
-    message_text = message_text[:4000]
 
     # Интерактивная inline-кнопка прямо под сообщением
     reply_markup = {
@@ -403,24 +468,7 @@ def send_telegram(chat_id: str, title: str, url: str, enriched: EnrichedArticle)
         ]
     }
 
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": message_text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": False,
-        "reply_markup": reply_markup,
-    }
-    try:
-        resp = requests.post(api_url, json=payload, timeout=10)
-        # DevSec: Fallback на чистый текст при повреждении тегов HTML
-        if not resp.ok and "can't parse entities" in resp.text:
-            plain_text = re.sub(r"<[^>]+>", "", message_text)
-            payload["text"] = plain_text
-            payload.pop("parse_mode", None)
-            requests.post(api_url, json=payload, timeout=10)
-    except Exception as e:
-        print(f"Ошибка отправки в Telegram: {e}")
+    post_telegram(chat_id, message_text, reply_markup)
 
 
 def send_sunday_digest(db: Database, target_chat_ids: List[str]):
@@ -431,13 +479,14 @@ def send_sunday_digest(db: Database, target_chat_ids: List[str]):
     if now.weekday() != 6:
         return
 
-    week_key = f"{now.year}-W{now.isocalendar().week}"
+    iso = now.isocalendar()
+    week_key = f"{iso.year}-W{iso.week}"
     if db.is_digest_sent(week_key):
         print(f"Воскресный дайджест за {week_key} уже отправлялся ранее.")
         return
 
     print("Формируем воскресный аналитический дайджест...")
-    articles = db.get_recent_articles(limit=50)
+    articles = db.get_recent_articles()
     if not articles or len(articles) < 3:
         print("Недостаточно публикаций в базе для дайджеста.")
         return
@@ -483,7 +532,7 @@ def send_sunday_digest(db: Database, target_chat_ids: List[str]):
 
     digest_text = (
         f"📊 <b>НЕДЕЛЬНЫЙ ДАЙДЖЕСТ ТЕХНОЛОГИЙ</b>\n"
-        f"<i>Итоги недели в Data, ML & Big Data по данным DWH</i>\n\n"
+        f"<i>Итоги недели в Data, ML &amp; Big Data по данным DWH</i>\n\n"
         f"🔥 <b>Топ технологий недели:</b>\n"
         f"{tech_text}\n\n"
         f"🏆 <b>Статья недели:</b>\n"
@@ -492,32 +541,16 @@ def send_sunday_digest(db: Database, target_chat_ids: List[str]):
         f"{top_summary}\n\n"
         f"📦 <i>Всего проанализировано за период: {len(articles)} публикаций</i>"
     )
-    digest_text = digest_text[:4000]
+
 
     reply_markup = {
         "inline_keyboard": [
-            [{"text": "📖 Читать статью недели на Хабре ↗", "url": top_url}]
+            [{"text": "📖 Читать статью недели на Хабре ↗", "url": html.unescape(top_url)}]
         ]
     }
 
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    for chat_id in target_chat_ids:
-        payload = {
-            "chat_id": chat_id,
-            "text": digest_text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": False,
-            "reply_markup": reply_markup,
-        }
-        try:
-            resp = requests.post(api_url, json=payload, timeout=10)
-            if not resp.ok and "can't parse entities" in resp.text:
-                payload["text"] = re.sub(r"<[^>]+>", "", digest_text)
-                payload.pop("parse_mode", None)
-                requests.post(api_url, json=payload, timeout=10)
-        except Exception as e:
-            print(f"Ошибка отправки дайджеста: {e}")
-
+    db.deliver(week_key, target_chat_ids,
+               lambda chat_id: post_telegram(chat_id, digest_text, reply_markup))
     db.mark_digest_sent(week_key)
     print(f"Воскресный дайджест за {week_key} успешно отправлен.")
 
@@ -526,32 +559,39 @@ def send_sunday_digest(db: Database, target_chat_ids: List[str]):
 # 5. Main Pipeline
 # ==========================================
 def main():
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Ошибка: Укажите TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в файле .env!")
-        return
-
-    target_chat_ids = [cid.strip() for cid in TELEGRAM_CHAT_ID.split(",") if cid.strip()]
+    target_chat_ids = [cid.strip() for cid in (TELEGRAM_CHAT_ID or "").split(",") if cid.strip()]
+    if not (TELEGRAM_BOT_TOKEN or "").strip() or not target_chat_ids:
+        raise RuntimeError("Укажите TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID")
+    failures = []
     db = Database()
     try:
         print("Проверяем ленты Хабра (Data Engineering, ML, Big Data)...")
 
+        pending = {row[0] for row in db._delivery_query(
+            "SELECT item FROM deliveries WHERE recipient = ? AND item NOT IN (SELECT url FROM articles)", [""]
+        )}
         for feed_title, feed_url in HABR_RSS_FEEDS:
             feed = feedparser.parse(feed_url)
+            if feed.get("status", 200) >= 400 or (not feed.entries and not feed.get("version")):
+                failures.append(f"Не удалось загрузить RSS: {feed_title}")
+                continue
             print(f"Проверяем хаб: {feed_title}...")
 
             # DevSec: Фильтруем только проверенные ссылки Habr и новые статьи
             unseen_in_feed = [
                 e for e in feed.entries 
-                if hasattr(e, "link") and is_safe_habr_url(e.link) and not db.is_already_seen(e.link)
+                if e.get("title") and is_safe_habr_url(e.get("link")) and not db.is_already_seen(e.link)
             ]
             if not unseen_in_feed:
                 print(f"В хабе {feed_title} нет новых статей.")
                 continue
 
-            unseen_in_feed.sort(key=lambda e: e.get("published_parsed") or 0, reverse=True)
+            unseen_in_feed.sort(key=lambda e: e.get("published_parsed") or (), reverse=True)
 
             # Выбираем лучшую статью через AI
-            best_entry = choose_best_article(unseen_in_feed, feed_title)
+            best_entry = next((e for e in unseen_in_feed if e.link in pending), None)
+            if best_entry is None:
+                best_entry = choose_best_article(unseen_in_feed, feed_title)
             print(f"[{feed_title}] Выбрана статья: {best_entry.title}")
 
             # Извлекаем структурированные данные (Pydantic + JSON)
@@ -559,15 +599,21 @@ def main():
             enriched = extract_structured_data(best_entry.title, article_desc)
 
             # Отправляем в Telegram с бейджами, хэштегами и интерактивной кнопкой
-            for chat_id in target_chat_ids:
-                send_telegram(chat_id, best_entry.title, best_entry.link, enriched)
+            try:
+                db.deliver(best_entry.link, target_chat_ids, lambda chat_id: send_telegram(
+                    chat_id, best_entry.title, best_entry.link, enriched
+                ))
+            except TelegramError as exc:
+                pending.add(best_entry.link)
+                failures.append(f"{feed_title}: {exc}")
+                continue
 
             # Сохраняем выбранную статью в облачную базу с метаданными
             db.save_article(best_entry.link, best_entry.title, feed_title, enriched)
 
             # Остальные кандидаты архивируем в базе с авторским описанием и локальными тегами (0 токенов Groq)
             for entry in unseen_in_feed:
-                if entry.link != best_entry.link:
+                if entry.link != best_entry.link and entry.link not in pending:
                     cand_desc = re.sub(r'<[^>]+>', ' ', getattr(entry, 'summary', '')).strip()
                     cand_desc = ' '.join(cand_desc.split())[:400]
                     db.save_article(entry.link, entry.title, feed_title, None, candidate_desc=cand_desc)
@@ -576,6 +622,8 @@ def main():
 
         # Проверка и отправка еженедельного аналитического дайджеста (по воскресеньям)
         send_sunday_digest(db, target_chat_ids)
+        if failures:
+            raise RuntimeError(", ".join(failures))
 
     finally:
         db.close()

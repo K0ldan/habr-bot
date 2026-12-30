@@ -1,8 +1,8 @@
 # Habr Data & ML Engineering Radar
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.13+](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
 [![Security: Bandit](https://img.shields.io/badge/security-bandit-green.svg)](https://github.com/PyCQA/bandit)
-[![SCA: pip--audit](https://img.shields.io/badge/dependencies-pip--audit%20clean-green.svg)](https://github.com/pypa/pip-audit)
+[![SCA: pip--audit](https://img.shields.io/badge/dependencies-pip--audit-blue.svg)](https://github.com/pypa/pip-audit)
 [![DWH: Turso Cloud](https://img.shields.io/badge/database-Turso%20libSQL-blueviolet.svg)](https://turso.tech/)
 [![OLAP: DuckDB](https://img.shields.io/badge/OLAP-DuckDB%20Fast-yellow.svg)](https://duckdb.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -83,7 +83,7 @@ flowchart TD
 2. **SAST (Static Application Security Testing):**
    * Анализ исходного кода на каждом CI/CD прогоне через **Bandit** (`-ll -ii`): 0 уязвимостей на 900+ строк кода.
 3. **SCA (Software Composition Analysis):**
-   * Автоматический аудит проектных зависимостей по базе CVE через **pip-audit**.
+   * Ошибки **pip-audit** для зависимостей бота блокируют запуск. Аудит полной установки с дашбордом выводит предупреждение при ошибке.
 4. **AppSec & Network Hardening:**
    * Белый список официальных доменов (`https://habr.com/`) для защиты от SSRF.
    * Экранирование спецсимволов (`html.escape`) перед отправкой в Telegram API.
@@ -104,6 +104,7 @@ flowchart TD
 
 2. **Установите зависимости:**
    ```bash
+   # Python 3.13+. Для запуска только бота используйте requirements-bot.txt.
    pip install -r requirements.txt
    ```
 

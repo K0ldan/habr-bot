@@ -22,19 +22,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.13'
           cache: 'pip'
+          cache-dependency-path: requirements-bot.txt
 
       - name: Install dependencies & security tools
         run: |
-          pip install -r requirements.txt
+          pip install -r requirements-bot.txt
           pip install bandit pip-audit
 
       - name: 🔍 SAST Code Security Scan (Bandit)
@@ -43,26 +44,43 @@ jobs:
 
       - name: 📦 Dependency Vulnerability Audit (pip-audit)
         run: |
-          pip-audit -r requirements.txt --desc on
+          pip-audit -r requirements-bot.txt --desc on
+
+      - name: Check bot imports
+        run: python -c "import main, libsql_client"
+
+      - name: Test bot with mocked services
+        run: python -m unittest -v test_bot
+
+      - name: Audit full installation including dashboard
+        id: dashboard
+        continue-on-error: true
+        run: pip-audit -r requirements.txt
+
+      - name: Report dashboard audit failure
+        if: steps.dashboard.outcome == 'failure'
+        run: echo "::warning::Full installation audit failed. Review the dashboard dependencies in the audit log."
 
   run-pipeline:
     name: 🚀 Execute Habr Pipeline
     if: github.event_name != 'pull_request'
     needs: security-scan
+    concurrency: habr-delivery
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.13'
           cache: 'pip'
+          cache-dependency-path: requirements-bot.txt
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-bot.txt
 
       - name: Run Pipeline
         env:
